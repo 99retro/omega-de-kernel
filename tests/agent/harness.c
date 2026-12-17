@@ -240,6 +240,15 @@ int main(int argc, char** argv) {
 	uint16_t in = 0;
 	uint32_t v;
 
+	if (getenv("LINK_SMOKE")) { // any patched game: does the agent come up and read its header?
+		frames(600, 0);
+		uint8_t title[16] = { 0 };
+		bool hello = exchange(STATUS_MAGIC, &in) && in == MAGIC;
+		bool read = hello && readMem(0x080000A0, title, 16);
+		printf("agent %s, header \"%.16s\", %d runs repeated, frame %u\n", hello ? "answers" : "SILENT", read ? (char*) title : "?", retries, (unsigned) core->frameCounter(core));
+		return !read;
+	}
+
 	// The agent takes the idle port and offers its magic.
 	frames(30, 0);
 	CHECK(exchange(STATUS_MAGIC, &in), "agent never took the port");
