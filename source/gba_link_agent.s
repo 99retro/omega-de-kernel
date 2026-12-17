@@ -6,13 +6,32 @@
 @; port is the parent. Multiplayer mode needs only SC, SD, SI and GND,
 @; which is all the child end of a 2-player cable carries (no SO).
 @;
-@; Protocol v2. Words are 16 bit. Each exchange carries one command in and
+@; Protocol v3. Words are 16 bit. Each exchange carries one command in and
 @; the answer to the previous command out.
 @;   0nnnnnnn nnnnnnnn  READ     answer the 2 bytes at page base + n * 2
-@;   10...... .....ppp  SETPAGE  select page p, zero the read counter,
+@;   100..... .....ppp  SETPAGE  select page p, zero the read counter,
 @;                               answer the command itself
 @;   11...... .......0  STATUS   answer LINK_MAGIC
 @;   11...... .......1  STATUS   answer page << 8 | read counter
+@; v3 adds writes and resets (0xAxxx), each a short sequence. The agent
+@; checks a step against the answer to the step before, which it reads back
+@; from SIOMULTI1: in multiplayer mode the hardware keeps there the word
+@; this GBA itself sent in the exchange that just ended.
+@;   A0hh  ADDR_HI  answer A0hh
+@;   A1ll  ADDR_LO  after ADDR_HI: answer hhll, the byte offset in the page
+@;   A200  ARM      after ADDR_LO: answer hhll again
+@;   A3bb  DATA     after ARM or DATA: write byte bb at page base + the
+@;                  offset answered last, answer offset + 1
+@;   A500  RESET_ARM  answer 5AFE
+@;   A600  RESET_GAME after RESET_ARM: restart the game (no answer)
+@;   A601  RESET_MENU after RESET_ARM: back to the EZ-Flash menu
+@; A step out of order answers DEAD and starts over. The parent sends ARM,
+@; and then DATA, only once it has seen ADDR_LO's answer come back right
+@; (it arrives during ARM's exchange): a corrupted address is never written
+@; to, and each DATA's answer tells the parent where the next byte goes.
+@; Writes are bytewise (save RAM is 8 bit) and only to pages 0-5: ROM and
+@; I/O answer DEAD. The step reached is kept in JOYSTAT bits 4-5, which hold
+@; on hardware; every other command clears it.
 @; Pages are 64 KiB: 0-3 EWRAM, 4 IWRAM, 5 save RAM, 6 ROM start, 7 I/O.
 @; There is no ready line: a word sent before the previous one was served
 @; replaces it. The read counter (mod 32) lets the parent catch that: it
@@ -43,6 +62,8 @@ REG_SIOMULTI0	= 0x20		@; offsets from 0x04000100
 REG_SIOCNT	= 0x28
 REG_SIOMLT_SEND	= 0x2A
 REG_RCNT	= 0x34
+REG_JOYSTAT	= 0x58
+REG_SIOMULTI1	= 0x22
 REG_IE		= 0x00		@; offsets from 0x04000200
 REG_IF		= 0x02
 
@@ -101,6 +122,8 @@ ours:
 	beq	read
 	tst	r1, #0x4000
 	bne	status
+	tst	r1, #0x2000
+	bne	steps
 	and	r3, r1, #7		@; SETPAGE
 	mov	r12, #SIO_OURS & 0xFF00
 	orr	r12, r12, #SIO_OURS & 0xFF
@@ -135,6 +158,9 @@ status:
 	orr	r1, r1, r3, lsr #1
 
 reply:
+	mov	r3, #0
+reply_step:
+	strh	r3, [r2, #REG_JOYSTAT]
 	strh	r1, [r2, #REG_SIOMLT_SEND]
 ack:
 	add	r2, r0, #0x200
@@ -160,11 +186,150 @@ chain:
 	movne	pc, r1
 	ldr	pc, [r0, #-0xC]		@; game's handler, relocated to 0x03007FF4
 
+@; Writes and resets. r1 command, r2 0x04000100; r4/r5 borrowed on the
+@; IRQ stack.
+steps:
+	stmfd	sp!, {r4, r5}
+	ldrh	r4, [r2, #REG_JOYSTAT]
+	and	r4, r4, #0x30		@; step reached << 4
+	ldrh	r5, [r2, #REG_SIOMULTI1] @; our last answer, as it went out
+	and	r3, r1, #0xF000
+	cmp	r3, #0xA000
+	bne	step_bad
+	and	r3, r1, #0x0F00
+	and	r1, r1, #0xFF
+	cmp	r3, #0x0000
+	beq	addr_hi
+	cmp	r3, #0x0100
+	beq	addr_lo
+	cmp	r3, #0x0200
+	beq	arm
+	cmp	r3, #0x0300
+	beq	data
+	cmp	r3, #0x0500
+	beq	reset_arm
+	cmp	r3, #0x0600
+	beq	reset
+step_bad:
+	mov	r1, #0xDE00
+	orr	r1, r1, #0xAD
+	mov	r3, #0
+	b	step_done
+addr_hi:
+	orr	r1, r1, #0xA000
+	mov	r3, #0x10
+	b	step_done
+addr_lo:
+	cmp	r4, #0x10
+	bne	step_bad
+	and	r3, r5, #0xFF00
+	cmp	r3, #0xA000
+	bne	step_bad
+	and	r5, r5, #0xFF
+	orr	r1, r1, r5, lsl #8
+	mov	r3, #0x20
+	b	step_done
+arm:
+	cmp	r4, #0x20
+	bne	step_bad
+	mov	r1, r5
+	mov	r3, #0x30
+	b	step_done
+data:
+	cmp	r4, #0x30
+	bne	step_bad
+	ldrh	r3, [r2, #REG_SIOCNT]
+	and	r3, r3, #SIO_PAGE
+	cmp	r3, #6 << 9		@; ROM and I/O: no
+	bhs	step_bad
+	adr	r12, pages
+	ldr	r3, [r12, r3, lsr #7]
+	strb	r1, [r3, r5]
+	add	r1, r5, #1
+	mov	r3, #0x30
+step_done:
+	ldmfd	sp!, {r4, r5}
+	b	reply_step
+reset_arm:
+	ldr	r1, reset_word
+	mov	r3, #0
+	b	step_done
+reset:
+	ldr	r3, reset_word
+	cmp	r5, r3
+	bne	step_bad
+	cmp	r1, #1
+	beq	reset_menu
+	@; The game: how the kernel's reset hotkey ends, without switching the
+	@; cartridge. RegisterRamReset 0xFC clears I/O, sound, SIO and video;
+	@; SoftReset clears the top of IWRAM and enters the ROM, whose patched
+	@; entry puts the kernel's stub and this agent back in front of the game.
+	mov	r0, #0x4000000
+	add	r1, r0, #0x200
+	strh	r0, [r1, #8]		@; IME off (the low half of 0x4000000 is 0)
+	mov	r1, #0
+	str	r1, [r0, #-8]		@; 0x03007FF8: SoftReset's flag (7FFA) = 0: ROM
+	mov	r0, #0xFC
+	swi	0x010000		@; RegisterRamReset
+	swi	0x000000		@; SoftReset
+reset_menu:
+	@; The menu: the kernel's reset hotkey (gba_sleep_patch.s reset_now),
+	@; run from EWRAM since it switches the cartridge back to the kernel.
+	adr	r1, menu_code
+	adr	r3, menu_end
+	mov	r2, #0x02000000
+1:	ldr	r0, [r1], #4
+	str	r0, [r2], #4
+	cmp	r1, r3
+	blt	1b
+	mov	r0, #0x02000000
+	add	r0, r0, #1
+	bx	r0
+reset_word:
+	.word	0x5AFE
+
+	.thumb
+menu_code:			@; gba_sleep_patch.s reset_code, unchanged
+	mov r0,#0x20
+	lsl r3,r0,#22 @;#0x8000000 r3
+	lsl r0,r0,#12 @;#0x0020000
+	add r4,r3,r0  @;#0x8020000 r4
+	add r5,r4,r0  @;#0x8040000 r5
+	lsl r1,r0,#8  @;#0x2000000
+	add r2,r3,r1  @;#0xa000000
+	lsr r1,r3,#4  @;#0x0800000
+	sub r6,r2,r1  @;#0x9800000
+	lsr r1,r1,#4  @;#0x0080000
+	add r6,r6,r1  @;#0x9880000 r6
+	sub r2,r2,r0  @;#0x9fe0000 r2
+	sub r7,r2,r0  @;#0x9fc0000 r7
+	mov r0,#210
+	lsl r0,r0,#8  @;0xd200 r0
+	mov r1,#21
+	lsl r1,r1,#8  @;0x1500 r1
+	strh r0,[r2]
+	strh r1,[r3]
+	strh r0,[r4]
+	strh r1,[r5]
+	lsr r0,r3,#12 @;#0x0008000 r0
+	add r0,#2
+	strh r0,[r6]
+	strh r1,[r7]
+	lsl r1,r0,#11 @;#0x4000000
+	sub r1,r1,#8  @;#0x3FFFFFA
+	mov r0,#0xfc  @;#252 r0
+	str r0,[r1]   @;#0x3FFFFFA (mirror of #0x3007FFA
+	swi 0x01
+	swi 0x00
+	.align	2
+menu_end:
+	.arm
+
 pages:
 	.word	0x02000000, 0x02010000, 0x02020000, 0x02030000
 	.word	0x03000000, 0x0E000000, 0x08000000, 0x04000000
 link_magic:
-	.word	0x4C02			@; "L", protocol 2
+	.word	0x4C03			@; "L", protocol 3
 Link_agent_return:
 	.word	0x12345678		@; patched: original entry point
 Link_agent_next:

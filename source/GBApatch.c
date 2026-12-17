@@ -281,7 +281,7 @@ void SetTrimSize(u8* buffer,u32 romsize,u32 iSize,u32 mode,BYTE saveMODE)
 	if(gl_cheat_on==1){
 		PATCH_LENGTH = 0x2000;
 	}
-	PATCH_LENGTH += 0x200; // link agent
+	PATCH_LENGTH += 0x400; // link agent (v3: 808 bytes)
 	
   if(0)
   {

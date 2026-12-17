@@ -8,7 +8,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAGIC 0x4C02
+#define MAGIC 0x4C03
+#define ADDR_HI(o) (0xA000 | ((o) >> 8))
+#define ADDR_LO(o) (0xA100 | ((o) & 0xFF))
+#define ARM 0xA200
+#define DATA(b) (0xA300 | (b))
+#define RESET_ARM 0xA500
+#define RESET_GAME 0xA600
+#define RESET_MENU 0xA601
+#define DEAD 0xDEAD
 #define READ(offset) (((offset) >> 1) & 0x7FFF)
 #define SETPAGE(page) (0x8000 | (page))
 #define STATUS_MAGIC 0xC000
@@ -35,8 +43,16 @@ static int failures;
 		} \
 	} while (0)
 
+// The one thing logged that matters: the kernel's switch back to itself
+// (RESET_MENU writes 0xD200 to 0x09FE0000 first; mGBA calls it a bad store).
+static bool kernelSwitch;
 static void quiet(struct mLogger* l, int cat, enum mLogLevel lvl, const char* fmt, va_list args) {
-	(void) l; (void) cat; (void) lvl; (void) fmt; (void) args;
+	(void) l; (void) cat; (void) lvl;
+	char line[160];
+	vsnprintf(line, sizeof line, fmt, args);
+	if (strstr(line, "09FE0000")) {
+		kernelSwitch = true;
+	}
 }
 static struct mLogger logger = { .log = quiet };
 
@@ -193,6 +209,44 @@ static uint32_t read32(uint32_t addr) {
 	return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t) b[3] << 24;
 }
 
+// Write len (<= 28) bytes as the ESP does: the address first, checked from
+// ADDR_LO's answer (it comes back during ARM's exchange), then the bytes,
+// each answered with the offset of the next. False if any answer is off.
+static bool writeMem(uint32_t addr, const uint8_t* data, int len) {
+	int page = pageOf(addr);
+	uint16_t off = addr & 0xFFFF;
+	txq[0] = SETPAGE(page), txq[1] = ADDR_HI(off), txq[2] = ADDR_LO(off), txq[3] = ARM;
+	if (!transact(4) || rxq[2] != ADDR_HI(off) || rxq[3] != off) {
+		return false;
+	}
+	for (int i = 0; i < len; i++) {
+		txq[i] = DATA(data[i]);
+	}
+	txq[len] = STATUS_MAGIC;
+	if (!transact(len + 1) || rxq[0] != off) {
+		return false;
+	}
+	for (int i = 0; i < len; i++) {
+		if (rxq[i + 1] != (uint16_t) (off + i + 1)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// RESET_ARM then the reset. RESET_ARM's answer comes back during the reset's
+// own exchange: when it is 5AFE the agent saw it too and the reset is under
+// way; else a word was dropped and the pair is sent again.
+static bool reset(uint16_t which) {
+	for (int i = 0; i < 5; i++) {
+		txq[0] = RESET_ARM, txq[1] = which;
+		if (transact(2) && rxq[1] == 0x5AFE) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // Verified bytes read from EWRAM during one second of game time.
 static int bytesPerSecond(int keys) {
 	uint8_t buf[256];
@@ -297,6 +351,52 @@ int main(int argc, char** argv) {
 	int slow = bytesPerSecond(KEY_L);
 	CHECK(slow >= 32, "only %d bytes/s with IE rewritten", slow);
 	gap = GAP_FAST;
+
+	// v3: writes, checked by reading back.
+	core->setKeys(core, 0);
+	uint8_t pattern[16], back[16];
+	for (int i = 0; i < 16; i++) {
+		pattern[i] = (uint8_t) (0x5A ^ i * 13);
+	}
+	CHECK(writeMem(0x02001000, pattern, 16), "EWRAM write");
+	CHECK(readMem(0x02001000, back, 16) && !memcmp(back, pattern, 16), "EWRAM write did not land");
+	CHECK(writeMem(0x03000501, pattern, 5), "IWRAM odd write");
+	CHECK(readMem(0x03000501, back, 5) && !memcmp(back, pattern, 5), "IWRAM odd write did not land");
+	CHECK(writeMem(0x0E000010, pattern, 8), "save RAM write");
+	CHECK(readMem(0x0E000010, back, 8) && !memcmp(back, pattern, 8), "save RAM write did not land");
+	CHECK(writeMem(0x0E00FFFE, pattern, 2), "save RAM write at the page end");
+	// Out of order, refused pages, wrong arming: DEAD and nothing written.
+	txq[0] = SETPAGE(0), txq[1] = DATA(0x77), txq[2] = STATUS_MAGIC;
+	CHECK(transact(3) && rxq[2] == DEAD, "DATA without ARM answered %04X", rxq[2]);
+	txq[0] = SETPAGE(0), txq[1] = ADDR_LO(0x1000), txq[2] = ARM, txq[3] = STATUS_MAGIC;
+	CHECK(transact(4) && rxq[2] == DEAD && rxq[3] == DEAD, "ADDR_LO without ADDR_HI answered %04X %04X", rxq[2], rxq[3]);
+	CHECK(readMem(0x02001000, back, 1) && back[0] == pattern[0], "a refused write landed");
+	txq[0] = SETPAGE(6), txq[1] = ADDR_HI(0x10), txq[2] = ADDR_LO(0x10), txq[3] = ARM, txq[4] = DATA(0), txq[5] = STATUS_MAGIC;
+	CHECK(transact(6) && rxq[5] == DEAD, "ROM write answered %04X", rxq[5]);
+	txq[0] = SETPAGE(7), txq[1] = ADDR_HI(0x200), txq[2] = ADDR_LO(0x200), txq[3] = ARM, txq[4] = DATA(0), txq[5] = STATUS_MAGIC;
+	CHECK(transact(6) && rxq[5] == DEAD, "I/O write answered %04X", rxq[5]);
+	txq[0] = SETPAGE(0), txq[1] = RESET_GAME, txq[2] = STATUS_MAGIC;
+	CHECK(transact(3) && rxq[2] == DEAD, "RESET without RESET_ARM answered %04X", rxq[2]);
+	CHECK(read32(0x03000400) == 0xC0FFEE42, "game state lost");
+
+	// RESET_GAME: the game starts over (main puts the IWRAM value back) and
+	// the agent is in front of it again.
+	static const uint8_t zero[4];
+	CHECK(writeMem(0x03000400, zero, 4) && read32(0x03000400) == 0, "IWRAM clear");
+	CHECK(reset(RESET_GAME), "reset not sent");
+	frames(30, 0);
+	CHECK(exchange(STATUS_MAGIC, &in) && in == MAGIC, "agent gone after RESET_GAME (%04X)", in);
+	CHECK(read32(0x03000400) == 0xC0FFEE42, "game did not restart");
+	CHECK(!kernelSwitch, "RESET_GAME touched the cartridge");
+
+	// RESET_MENU: the kernel hotkey's code runs from EWRAM (on the cartridge
+	// it switches to the kernel; here the ROM stays and the game restarts).
+	CHECK(writeMem(0x03000400, zero, 4), "IWRAM clear");
+	CHECK(reset(RESET_MENU), "reset not sent");
+	frames(30, 0);
+	CHECK(exchange(STATUS_MAGIC, &in) && in == MAGIC, "agent gone after RESET_MENU (%04X)", in);
+	CHECK(kernelSwitch, "RESET_MENU did not switch the cartridge to the kernel");
+	CHECK(read32(0x03000400) == 0xC0FFEE42, "game did not restart after RESET_MENU");
 
 	// The game takes the port: the agent must leave it alone.
 	frames(3, KEY_A);
