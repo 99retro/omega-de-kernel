@@ -12,7 +12,12 @@ KERNEL_SLOT = 0x100000
 def link(kernel: bytes, image: bytes) -> bytes:
     if len(kernel) > KERNEL_SLOT:
         raise SystemExit(f"kernel is {len(kernel)} bytes, max {KERNEL_SLOT}")
-    return kernel.ljust(KERNEL_SLOT, b"\0") + image
+    # Same cartridge header as the shipped kernel: no title, no game code,
+    # maker "01". devkitPro stamps "src"/"0000"/"00" there instead.
+    k = bytearray(kernel)
+    k[0xA0:0xB2] = bytes(16) + b"01"
+    k[0xBD] = (-sum(k[0xA0:0xBD]) - 0x19) & 0xFF
+    return bytes(k).ljust(KERNEL_SLOT, b"\0") + image
 
 
 if __name__ == "__main__":
