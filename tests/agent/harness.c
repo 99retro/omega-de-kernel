@@ -9,7 +9,7 @@
 #include <string.h>
 #include "notice/notice_art.h"
 
-#define MAGIC 0x4C07
+#define MAGIC 0x4C08
 #define ADDR_HI(o) (0xA000 | ((o) >> 8))
 #define ADDR_LO(o) (0xA100 | ((o) & 0xFF))
 #define ARM 0xA200
