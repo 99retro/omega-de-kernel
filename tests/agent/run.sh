@@ -25,7 +25,7 @@ docker run --rm --platform linux/amd64 -v "$ROOT":/src -w /src/tests/agent devki
 python3 "$ROOT/tools/agent_patch.py" out/rom.gba out/agent.bin out/patched.gba
 
 [ "$(uname)" = Darwin ] && FRAMEWORKS="-framework CoreFoundation"
-cc -O1 -o out/harness harness.c -I.mgba/src/include -I.mgba/build/include \
+cc -O1 -o out/harness harness.c notice/notice_art.c -I.mgba/src/include -I.mgba/build/include \
   .mgba/build/libmgba.a -lm $FRAMEWORKS
 ./out/harness out/patched.gba
 if [ -f out/kernel_iwram.bin ]; then

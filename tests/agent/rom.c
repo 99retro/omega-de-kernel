@@ -1,6 +1,8 @@
 // Stand-in game for the link agent tests: a VBlank-driven loop that keeps
 // known values in EWRAM and IWRAM, and can grab the link port like a
 // multiplayer game does (A = take the port, B = let it go, L = rewrite IE every frame).
+// Sprites are on and OAM is rewritten (all hidden) every frame, like a game's
+// OAM update; R switches the OBJ tiles to 2D mapping.
 #include <gba.h>
 #include <stdio.h>
 
@@ -42,11 +44,15 @@ int main(void) {
 	IWRAM_VALUE = 0xC0FFEE42;
 	while (1) {
 		VBlankIntrWait();
+		for (int i = 0; i < 128; i++) {
+			((volatile u16*)0x07000000)[i * 4] = 0x0200; // hidden
+		}
 		EWRAM_FRAMES++;
 		if (!(EWRAM_FRAMES & 63)) {
 			iprintf("\x1b[8;1HSIOCNT %04X RCNT %04X", REG_SIOCNT, REG_RCNT);
 		}
 		u16 keys = ~REG_KEYINPUT;
+		REG_DISPCNT = MODE_0 | BG0_ON | OBJ_ON | ((keys & KEY_R) ? 0 : OBJ_1D_MAP);
 		if (keys & KEY_L) {
 			REG_IE = IRQ_VBLANK; // some games rewrite IE every frame
 		}

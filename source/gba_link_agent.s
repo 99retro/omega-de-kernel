@@ -6,7 +6,7 @@
 @; port is the parent. Multiplayer mode needs only SC, SD, SI and GND,
 @; which is all the child end of a 2-player cable carries (no SO).
 @;
-@; Protocol v4. Words are 16 bit. Each exchange carries one command in and
+@; Protocol v5. Words are 16 bit. Each exchange carries one command in and
 @; the answer to the previous command out.
 @;   0nnnnnnn nnnnnnnn  READ     answer the 2 bytes at page base + n * 2
 @;   100..... .....ppp  SETPAGE  select page p, zero the read counter,
@@ -37,6 +37,18 @@
 @; brightens the screen there for a moment when an achievement unlocks. The step reached is kept in JOYSTAT bits 4-5, which hold
 @; on hardware; every other command clears it.
 @; Pages are 64 KiB: 0-3 EWRAM, 4 IWRAM, 5 save RAM, 6 ROM start, 7 I/O.
+@; v5, the achievement notice. Page 7 also reaches video memory:
+@;   0000-3FFF I/O, 4000-43FF OAM, 4400-47FF palettes, 8000-FFFF OBJ VRAM
+@;   (0x06010000-0x06017FFF). Written on page 7: DISPSTAT (04-05), the blend
+@;   registers (50-55) and OBJ VRAM from F800 (its last 2 KiB, halfword
+@;   read-modify-write: VRAM ignores byte writes).
+@; While the word at 0x06017FFC is NOTICE_MAGIC, at every VCount interrupt
+@; (the parent sets DISPSTAT's line, in the VBlank, after the game's own OAM
+@; update) the agent copies 32 bytes from 0x06017FC0 to OAM 124-127 and 32
+@; from 0x06017FA0 to OBJ palette 15, and keeps the VCount interrupt enabled.
+@; The game never sees that interrupt meanwhile. The parent lays out the
+@; tiles (0x06017800 on) and both blocks, sets the word, and at the end puts
+@; the original OAM and palette in the blocks, waits, clears the word.
 @; There is no ready line: a word sent before the previous one was served
 @; replaces it. The read counter (mod 32) lets the parent catch that: it
 @; asks for it after a run of fewer than 32 READs and repeats the run.
@@ -76,6 +88,7 @@ SIO_PINS	= 0xFC		@; SI, SD, ID, error, busy: not ours to compare
 SIO_PAGE	= 0x0E00
 RCNT_COUNT	= 0x01F0
 IRQ_SERIAL	= 0x80
+IRQ_VCOUNT	= 0x04
 
 Link_agent_start:
 	mov	r0, #0x4000000
@@ -84,6 +97,38 @@ Link_agent_start:
 	ldr	pc, Link_agent_return
 
 Link_agent_irq:
+	add	r2, r0, #0x200
+	ldrh	r1, [r2, #REG_IF]
+	tst	r1, #IRQ_VCOUNT
+	beq	link_irq
+	mov	r12, #0x06000000
+	add	r12, r12, #0x18000
+	ldr	r3, [r12, #-4]!		@; 0x06017FFC
+	ldr	r1, notice_magic
+	cmp	r3, r1
+	bne	link_irq		@; no notice: the game's own VCount
+	sub	r12, r12, #0x5C		@; 0x06017FA0: palette, then OAM
+	mov	r3, #0x05000000
+	add	r3, r3, #0x3E0
+	stmfd	sp!, {r4-r7}
+	ldmia	r12!, {r4-r7}
+	stmia	r3!, {r4-r7}
+	ldmia	r12!, {r4-r7}
+	stmia	r3!, {r4-r7}
+	add	r3, r3, #0x02000000	@; 0x07000000 + 0x3E0 + 0x20
+	sub	r3, r3, #0x20
+	ldmia	r12!, {r4-r7}
+	stmia	r3!, {r4-r7}
+	ldmia	r12!, {r4-r7}
+	stmia	r3!, {r4-r7}
+	ldmfd	sp!, {r4-r7}
+	mov	r1, #IRQ_VCOUNT
+	strh	r1, [r2, #REG_IF]
+	ldrh	r1, [r2, #REG_IF]
+	ldrh	r3, [r2, #REG_IE]
+	tst	r1, r3
+	bxeq	lr			@; nothing else pending
+link_irq:
 	add	r2, r0, #0x100
 	ldrh	r1, [r2, #REG_RCNT]
 	ldrh	r3, [r2, #REG_SIOCNT]
@@ -142,6 +187,9 @@ read:
 	adr	r12, pages
 	ldr	r3, [r12, r3, lsr #7]
 	add	r3, r3, r1, lsl #1
+	stmfd	sp!, {lr}
+	bl	map7
+	ldmfd	sp!, {lr}
 	ldrb	r1, [r3]		@; bytewise: save RAM is 8 bit
 	ldrb	r12, [r3, #1]
 	orr	r1, r1, r12, lsl #8
@@ -170,8 +218,14 @@ ack:
 	add	r2, r0, #0x200
 	mov	r1, #IRQ_SERIAL
 	strh	r1, [r2, #REG_IF]	@; acknowledge our interrupt
+	mov	r12, #0x06000000
+	add	r12, r12, #0x18000
+	ldr	r3, [r12, #-4]
+	ldr	r12, notice_magic
 	ldrh	r1, [r2, #REG_IE]
 	orr	r1, r1, #IRQ_SERIAL
+	cmp	r3, r12
+	orreq	r1, r1, #IRQ_VCOUNT	@; a notice shows: keep its interrupt
 	strh	r1, [r2, #REG_IE]
 	ldrh	r3, [r2, #REG_IF]
 	tst	r1, r3
@@ -253,18 +307,56 @@ data:
 	blo	data_ok
 	cmp	r3, #7 << 9		@; ROM: no
 	bne	step_bad
-	sub	r12, r5, #0x50		@; I/O: only the blend registers BLDCNT,
-	cmp	r12, #5			@; BLDALPHA, BLDY (0x50-0x55), for the
-	bhi	step_bad		@; parent's flash on an unlock
+	cmp	r5, #0xF800		@; page 7: OBJ VRAM's last 2 KiB,
+	bhs	data_vram
+	sub	r12, r5, #0x50		@; the blend registers BLDCNT, BLDALPHA,
+	cmp	r12, #5			@; BLDY (0x50-0x55),
+	bls	data_ok
+	sub	r12, r5, #4		@; DISPSTAT (0x04-0x05)
+	cmp	r12, #1
+	bhi	step_bad
 data_ok:
 	adr	r12, pages
 	ldr	r3, [r12, r3, lsr #7]
 	strb	r1, [r3, r5]
+data_next:
 	add	r1, r5, #1
 	mov	r3, #0x30
 step_done:
 	ldmfd	sp!, {r4, r5}
 	b	reply_step
+data_vram:
+	add	r12, r5, #0x06000000
+	add	r12, r12, #0x8000
+	tst	r12, #1
+	bic	r12, r12, #1
+	ldrh	r3, [r12]
+	bicne	r3, r3, #0xFF00
+	orrne	r3, r3, r1, lsl #8
+	biceq	r3, r3, #0xFF
+	orreq	r3, r3, r1
+	strh	r3, [r12]
+	b	data_next
+
+@; Page 7 address (0x0400xxxx) in r3 to the memory it stands for; other pages
+@; untouched. r12 free. Called with bl: lr is saved and put back around it.
+map7:
+	and	r12, r3, #0xFF000000
+	cmp	r12, #0x04000000
+	bxne	lr
+	sub	r12, r3, #0x04000000
+	cmp	r12, #0x8000
+	addhs	r3, r12, #0x06000000	@; 8000-FFFF: 0x06010000 on
+	addhs	r3, r3, #0x8000
+	bxhs	lr
+	subs	r12, r12, #0x4000
+	bxlo	lr			@; I/O
+	cmp	r12, #0x400
+	addlo	r3, r12, #0x07000000	@; OAM
+	subhs	r12, r12, #0x400
+	addhs	r3, r12, #0x05000000	@; palettes (and on)
+	bx	lr
+
 reset_arm:
 	ldr	r1, reset_word
 	mov	r3, #0
@@ -344,7 +436,9 @@ pages:
 	.word	0x02000000, 0x02010000, 0x02020000, 0x02030000
 	.word	0x03000000, 0x0E000000, 0x08000000, 0x04000000
 link_magic:
-	.word	0x4C04			@; "L", protocol 4
+	.word	0x4C05			@; "L", protocol 5
+notice_magic:
+	.word	0x4E4F5449		@; "ITON": a notice shows
 Link_agent_return:
 	.word	0x12345678		@; patched: original entry point
 Link_agent_next:

@@ -7,8 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "notice/notice_art.h"
 
-#define MAGIC 0x4C04
+#define MAGIC 0x4C05
 #define ADDR_HI(o) (0xA000 | ((o) >> 8))
 #define ADDR_LO(o) (0xA100 | ((o) & 0xFF))
 #define ARM 0xA200
@@ -47,6 +48,8 @@ static int failures;
 // The one thing logged that matters: the kernel's switch back to itself
 // (RESET_MENU writes 0xD200 to 0x09FE0000 first; mGBA calls it a bad store).
 static bool kernelSwitch;
+static color_t* video;
+static unsigned videoW, videoH;
 static void quiet(struct mLogger* l, int cat, enum mLogLevel lvl, const char* fmt, va_list args) {
 	(void) l; (void) cat; (void) lvl;
 	char line[160];
@@ -246,6 +249,75 @@ static bool writeMem(uint32_t addr, const uint8_t* data, int len) {
 	return false;
 }
 
+// A 24-bit BMP of the screen (sips turns it into a PNG).
+static void screenshot(const char* path) {
+	FILE* f = fopen(path, "wb");
+	uint32_t row = videoW * 3, size = 54 + row * videoH;
+	uint8_t h[54] = { 'B', 'M' };
+	h[2] = size, h[3] = size >> 8, h[4] = size >> 16, h[10] = 54, h[14] = 40;
+	h[18] = videoW, h[19] = videoW >> 8, h[22] = videoH, h[26] = 1, h[28] = 24;
+	fwrite(h, 1, 54, f);
+	for (int y = videoH - 1; y >= 0; y--) {
+		for (unsigned x = 0; x < videoW; x++) {
+			uint32_t c = video[y * videoW + x];
+			uint8_t px[3] = { c >> 16, c >> 8, c }; // B, G, R
+			fwrite(px, 1, 3, f);
+		}
+	}
+	fclose(f);
+}
+
+static bool writeBig(uint32_t addr, const uint8_t* data, int len) {
+	for (int at = 0; at < len; at += 28) {
+		if (!writeMem(addr + at, data + at, len - at < 28 ? len - at : 28)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+// The achievement notice, as the ESP shows it: tiles into OBJ VRAM's tail,
+// palette and OAM blocks, DISPSTAT's VCount line, the flag; then put back.
+static void noticeTest(int map1d, const char* shot) {
+	int keys = map1d ? 0 : 0x100; // R: 2D mapping
+	frames(2, keys);
+	uint8_t tiles[1024], vram[0x600];
+	uint16_t pal[16], oam[16], oldOam[16], oldPal[16], got[16];
+	uint8_t stat[2];
+	notice_art("Primeiro passo", "10 pts  Achou a espada", tiles, pal);
+	CHECK(readMem(0x040043E0, (uint8_t*) oldOam, 32) && readMem(0x040047E0, (uint8_t*) oldPal, 32), "OAM/palette read");
+	CHECK(readMem(0x0400F800, vram, sizeof vram) && readMem(0x04000004, stat, 2), "VRAM/DISPSTAT read");
+	notice_oam(map1d, oldOam, oam);
+	uint8_t art[0x600];
+	memcpy(art, vram, sizeof art);
+	for (int i = 0; i < 1024; i++) {
+		art[notice_tile_at(map1d, i)] = tiles[i];
+	}
+	CHECK(writeBig(0x0400F800, art, sizeof art), "notice tiles");
+	CHECK(writeBig(0x0400FFA0, (uint8_t*) pal, 32) && writeBig(0x0400FFC0, (uint8_t*) oam, 32), "notice blocks");
+	uint8_t line[2] = { stat[0] | 0x20, NOTICE_LINE };
+	CHECK(writeMem(0x04000004, line, 2), "DISPSTAT");
+	static const uint8_t magic[4] = { 0x49, 0x54, 0x4F, 0x4E };
+	CHECK(writeMem(0x0400FFFC, magic, 4), "notice flag");
+	frames(4, keys);
+	// The game hides every sprite at the start of the VBlank; the agent puts the
+	// box back at line 220. On screen: the box's gold edge at its left side.
+	uint32_t edge = video[8 * videoW + 56], inside = video[8 * videoW + 60];
+	CHECK(edge != inside && (edge & 0xFF) > 0xC0, "no notice on screen (%06X %06X)", edge, inside);
+	screenshot(shot);
+	// Put back: the game's own OAM and palette through the blocks, then off.
+	CHECK(writeBig(0x0400FFA0, (uint8_t*) oldPal, 32) && writeBig(0x0400FFC0, (uint8_t*) oldOam, 32), "blocks back");
+	frames(3, keys);
+	static const uint8_t off[4];
+	CHECK(writeMem(0x0400FFFC, off, 4) && writeMem(0x04000004, stat, 2), "notice off");
+	CHECK(writeBig(0x0400F800, vram, sizeof vram), "VRAM back");
+	frames(3, keys);
+	CHECK(readMem(0x040043E0, (uint8_t*) got, 32) && got[0] == 0x0200 && got[4] == 0x0200, "game OAM not back (%04X)", got[0]);
+	CHECK(readMem(0x040047E0, (uint8_t*) got, 32) && !memcmp(got, oldPal, 32), "palette not back");
+	uint16_t in = 0;
+	CHECK(exchange(STATUS_MAGIC, &in) && in == MAGIC, "agent gone after the notice");
+}
+
 // RESET_ARM then the reset. RESET_ARM's answer comes back during the reset's
 // own exchange: when it is 5AFE the agent saw it too and the reset is under
 // way; else a word was dropped and the pair is sent again.
@@ -291,7 +363,8 @@ int main(int argc, char** argv) {
 	mCoreInitConfig(core, NULL);
 	unsigned w, h;
 	core->desiredVideoDimensions(core, &w, &h);
-	color_t* video = malloc(w * h * sizeof(color_t));
+	video = malloc(w * h * sizeof(color_t));
+	videoW = w, videoH = h;
 	core->setVideoBuffer(core, video, w);
 	if (!mCoreLoadFile(core, argv[1])) {
 		printf("cannot load %s\n", argv[1]);
@@ -306,6 +379,13 @@ int main(int argc, char** argv) {
 	uint16_t in = 0;
 	uint32_t v;
 
+	if (getenv("DUMP_VRAM")) { // the libgba console font, for the notice art
+		frames(60, 0);
+		FILE* f = fopen(getenv("DUMP_VRAM"), "wb");
+		fwrite(gba->video.vram, 1, 0x8000, f);
+		fclose(f);
+		return 0;
+	}
 	if (getenv("LINK_SMOKE")) { // any patched game: does the agent come up and read its header?
 		frames(600, 0);
 		uint8_t title[16] = { 0 };
@@ -425,6 +505,9 @@ int main(int argc, char** argv) {
 		CHECK(writeMem(0x04000050, none, 2) && readMem(0x04000050, b, 2) && b[0] == 0, "BLDCNT put back");
 		CHECK(!writeOnce(0x04000056, none, 1) && !writeOnce(0x0400004E, none, 1), "I/O outside the blend registers written");
 	}
+
+	noticeTest(1, "out/notice-1d.bmp");
+	noticeTest(0, "out/notice-2d.bmp");
 
 	// A lost DATA: the next one names an offset the agent did not answer.
 	txq[0] = SETPAGE(0), txq[1] = ADDR_HI(0x1000), txq[2] = ADDR_LO(0x1000), txq[3] = ARM;
