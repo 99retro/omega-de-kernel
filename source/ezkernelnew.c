@@ -2780,7 +2780,7 @@ re_show_menu:
 		else if(keysdown & KEY_A)
 		{
 			if(MENU_line==1){//check switch
-				if(0) // link agent: addon boot works with every switch off	{
+				if(0)	{ // link agent: addon boot works with every switch off
 				// do nothing
 				}
 				else break;
