@@ -87,8 +87,7 @@ SIO_PINS	= 0xFC		@; SI, SD, ID, error, busy: not ours to compare
 SIO_PAGE	= 0x0E00
 RCNT_COUNT	= 0x01F0
 IRQ_SERIAL	= 0x80
-NOTICE_TOP	= 1		@; the box's lines (y 4, 16 tall, sprites fetched a line ahead)
-NOTICE_LINES	= 19
+NOTICE_LINE	= 192
 
 Link_agent_start:
 	mov	r0, #0x4000000
@@ -192,15 +191,13 @@ ack:
 	cmp	r3, r1
 	bne	ack_ie
 	ldrh	r3, [r0, #6]		@; VCOUNT
-	sub	r3, r3, #NOTICE_TOP
-	cmp	r3, #NOTICE_LINES
+	cmp	r3, #NOTICE_LINE
 	blo	ack_ie
 	@; A notice shows: its tiles, palette and sprites again, over whatever
-	@; the game put there since. On any line but the box's own (copying
-	@; while they are drawn tore it): a game that updates late in the VBlank
-	@; or in a slow frame (Castlevania) gets the box back before its next
-	@; frame. v7 copied only from line 192 and lost it there now and then.
-	@; The parent pings every ~0.5 ms.
+	@; the game put there since. Only late in the VBlank (from NOTICE_LINE):
+	@; after the game's own OAM and VRAM updates, and never while the screen
+	@; is drawn, which tore the box. The parent pings every ~0.5 ms, so a few
+	@; words land in that window each frame.
 	stmfd	sp!, {r4-r8}
 	sub	r12, r12, #0x440	@; 0x0203F800
 	mov	r3, #0x06000000
@@ -425,7 +422,7 @@ pages:
 	.word	0x02000000, 0x02010000, 0x02020000, 0x02030000
 	.word	0x03000000, 0x0E000000, 0x08000000, 0x04000000
 link_magic:
-	.word	0x4C08			@; "L", protocol 8
+	.word	0x4C07			@; "L", protocol 7
 notice_magic:
 	.word	0x4E4F5449		@; "ITON": a notice shows
 notice_flag:
