@@ -91,6 +91,11 @@ ours:
 	ldrh	r1, [r12, #REG_IF]
 	tst	r1, #IRQ_SERIAL
 	beq	keep_irq		@; some other interrupt: no word for us
+	ldrh	r1, [r2, #REG_SIOCNT]
+	tst	r1, #0x80		@; served late, the next exchange is already
+	bne	ack			@; running: its word is not there yet, and an
+					@; answer written now would go out half way.
+					@; Drop this one, the parent's count catches it.
 	ldrh	r1, [r2, #REG_SIOMULTI0]
 	tst	r1, #0x8000
 	beq	read
@@ -131,6 +136,7 @@ status:
 
 reply:
 	strh	r1, [r2, #REG_SIOMLT_SEND]
+ack:
 	add	r2, r0, #0x200
 	mov	r1, #IRQ_SERIAL
 	strh	r1, [r2, #REG_IF]	@; acknowledge our interrupt
