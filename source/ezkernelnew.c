@@ -1269,7 +1269,7 @@ u32 IWRAM_CODE Loadfile2PSRAM(TCHAR *filename)
 			DrawHZText12(msg,0,78+54,160-15,gl_color_text,1);
 			f_read(&gfile, pReadCache, 0x20000, &ret);//pReadCache max 0x20000 Byte
 			
-			if((gl_reset_on==1) || (gl_rts_on==1) || (gl_sleep_on==1) || (gl_cheat_on==1))		    
+			if(1) // link agent: always look for the IRQ vector, switches or not		    
 			{
 				PatchInternal((u32*)pReadCache,0x20000,blocknum);
 			}
