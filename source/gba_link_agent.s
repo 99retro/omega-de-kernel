@@ -33,7 +33,8 @@
 @; (it arrives during ARM's exchange): a corrupted address is never written
 @; to, and each DATA's answer tells the parent where the next byte goes.
 @; Writes are bytewise (save RAM is 8 bit) and only to pages 0-5: ROM and
-@; I/O answer DEAD. The step reached is kept in JOYSTAT bits 4-5, which hold
+@; I/O answer DEAD, but for the blend registers 0x50-0x55: the parent
+@; brightens the screen there for a moment when an achievement unlocks. The step reached is kept in JOYSTAT bits 4-5, which hold
 @; on hardware; every other command clears it.
 @; Pages are 64 KiB: 0-3 EWRAM, 4 IWRAM, 5 save RAM, 6 ROM start, 7 I/O.
 @; There is no ready line: a word sent before the previous one was served
@@ -248,8 +249,14 @@ data:
 	and	r1, r1, #0xFF
 	ldrh	r3, [r2, #REG_SIOCNT]
 	and	r3, r3, #SIO_PAGE
-	cmp	r3, #6 << 9		@; ROM and I/O: no
-	bhs	step_bad
+	cmp	r3, #6 << 9
+	blo	data_ok
+	cmp	r3, #7 << 9		@; ROM: no
+	bne	step_bad
+	sub	r12, r5, #0x50		@; I/O: only the blend registers BLDCNT,
+	cmp	r12, #5			@; BLDALPHA, BLDY (0x50-0x55), for the
+	bhi	step_bad		@; parent's flash on an unlock
+data_ok:
 	adr	r12, pages
 	ldr	r3, [r12, r3, lsr #7]
 	strb	r1, [r3, r5]

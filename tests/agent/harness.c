@@ -417,6 +417,15 @@ int main(int argc, char** argv) {
 		(void) before;
 	}
 
+	// The unlock flash: the blend registers are the only I/O written.
+	{
+		static const uint8_t bright[2] = { 0xBF, 0x00 }, none[2] = { 0, 0 };
+		uint8_t b[2];
+		CHECK(writeMem(0x04000050, bright, 2) && readMem(0x04000050, b, 2) && b[0] == 0xBF && b[1] == 0, "BLDCNT write");
+		CHECK(writeMem(0x04000050, none, 2) && readMem(0x04000050, b, 2) && b[0] == 0, "BLDCNT put back");
+		CHECK(!writeOnce(0x04000056, none, 1) && !writeOnce(0x0400004E, none, 1), "I/O outside the blend registers written");
+	}
+
 	// A lost DATA: the next one names an offset the agent did not answer.
 	txq[0] = SETPAGE(0), txq[1] = ADDR_HI(0x1000), txq[2] = ADDR_LO(0x1000), txq[3] = ARM;
 	txq[4] = DATA(0x1001, 0x77), txq[5] = DATA(0x1002, 0x78), txq[6] = STATUS_MAGIC;
