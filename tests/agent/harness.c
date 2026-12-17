@@ -9,12 +9,11 @@
 #include <string.h>
 
 #define MAGIC 0x4C02
-#define READ 0x0000
-#define SETL(addr) (0x4000 | ((addr) & 0x3FFF))
-#define SETH(addr) (0x8000 | (((addr) >> 14) & 0x3FFF))
+#define READ(offset) (((offset) >> 1) & 0x7FFF)
+#define SETPAGE(page) (0x8000 | (page))
 #define STATUS_MAGIC 0xC000
-#define STATUS_LO 0xC001
-#define STATUS_HI 0xC002
+#define STATUS_STATE 0xC001
+#define MAX_RUN 30 // the agent's read counter wraps at 32
 #define KEY_A 0x001
 #define KEY_B 0x002
 #define KEY_L 0x200
@@ -46,7 +45,7 @@ static uint16_t* io(int reg) {
 }
 
 static bool agentOwnsPort(void) {
-	return (*io(REG_RCNT) >> 4) == 0 && (*io(REG_SIOCNT) & 0xFF03) == 0x6103;
+	return (*io(REG_RCNT) & 0xC000) == 0 && (*io(REG_SIOCNT) & 0xF103) == 0x6103;
 }
 
 // The parent lives on the emulator's clock: every `gap` cycles it runs one
@@ -96,48 +95,67 @@ static bool exchange(uint16_t out, uint16_t* in) {
 	return done;
 }
 
-// One run of n READs. The answer to word i arrives with word i + 1, so the
-// run ends by asking for the address, which proves no word was dropped.
-static bool readRun(uint32_t addr, uint8_t* out, int n) {
-	int k = 0;
-	txq[k++] = SETH(addr);
-	txq[k++] = SETL(addr);
-	for (int i = 0; i < n; i++) {
-		txq[k++] = READ;
+// 64 KiB pages the agent can reach. -1: not readable.
+static int pageOf(uint32_t addr) {
+	switch (addr >> 24) {
+	case 2: return (addr >> 16) & 3;
+	case 3: return 4;
+	case 0xE: return 5;
+	case 8: return addr < 0x08010000 ? 6 : -1;
+	case 4: return 7;
 	}
-	txq[k++] = STATUS_LO;
-	txq[k++] = STATUS_HI;
+	return -1;
+}
+
+// One run of n READs inside a page. The answer to word i arrives with word
+// i + 1, so the run ends by asking for the read counter, which proves no
+// word was dropped.
+static bool readRun(int page, uint32_t offset, uint8_t* out, int n) {
+	int k = 0;
+	txq[k++] = SETPAGE(page);
+	for (int i = 0; i < n; i++) {
+		txq[k++] = READ(offset + i * 2);
+	}
+	txq[k++] = STATUS_STATE;
 	txq[k++] = STATUS_MAGIC;
 	if (!transact(k)) {
 		return false;
 	}
-	uint32_t end = (addr & 0x0FFFFFFF) + 2 * n;
-	if (rxq[n + 3] != (end & 0xFFFF) || rxq[n + 4] != end >> 16) {
+	if (rxq[n + 2] != (page << 8 | n)) {
 		if (getenv("LINK_DEBUG")) {
-			printf("run %08X n=%d gap=%d: end %04X:%04X want %08X, echoes %04X %04X, frame %u\n", addr, n, gap, rxq[n + 4], rxq[n + 3], end, rxq[1], rxq[2], (unsigned) core->frameCounter(core));
+			printf("run page %d offset %04X n=%d gap=%d: state %04X\n", page, offset, n, gap, rxq[n + 2]);
 		}
 		return false;
 	}
 	for (int i = 0; i < n; i++) {
-		out[i * 2] = rxq[i + 3];
-		out[i * 2 + 1] = rxq[i + 3] >> 8;
+		out[i * 2] = rxq[i + 2];
+		out[i * 2 + 1] = rxq[i + 2] >> 8;
 	}
 	return true;
 }
 
 static int retries;
 
-// Read len bytes (even), repeating runs that lost a word and falling back to
-// one word per frame when the game keeps our interrupt masked.
-static bool readMem(uint32_t addr, uint8_t* out, int len) {
+// Read len bytes from an even address, repeating runs that lost a word and
+// falling back to one word per frame when the game keeps our interrupt masked.
+static bool readEven(uint32_t addr, uint8_t* out, int len) {
 	while (len > 0) {
-		int n = len / 2;
-		int max = gap == GAP_FAST ? 64 : 8;
+		int page = pageOf(addr);
+		if (page < 0) {
+			return false;
+		}
+		uint32_t offset = addr & 0xFFFF;
+		int n = (len + 1) / 2;
+		int max = gap == GAP_FAST ? MAX_RUN : 8;
 		if (n > max) {
 			n = max;
 		}
+		if (n > (int) (0x10000 - offset) / 2) {
+			n = (0x10000 - offset) / 2;
+		}
+		uint8_t buf[MAX_RUN * 2];
 		int tries = 0;
-		while (!readRun(addr, out, n)) {
+		while (!readRun(page, offset, buf, n)) {
 			if (!agentOwnsPort()) {
 				return false;
 			}
@@ -150,9 +168,23 @@ static bool readMem(uint32_t addr, uint8_t* out, int len) {
 				return false;
 			}
 		}
-		addr += n * 2, out += n * 2, len -= n * 2;
+		int got = n * 2 > len ? len : n * 2;
+		memcpy(out, buf, got);
+		addr += got, out += got, len -= got;
 	}
 	return true;
+}
+
+static bool readMem(uint32_t addr, uint8_t* out, int len) {
+	if (addr & 1) { // READ is word aligned: fetch the byte before as well
+		uint8_t first[2];
+		if (!readEven(addr - 1, first, 2)) {
+			return false;
+		}
+		*out++ = first[1];
+		addr++, len--;
+	}
+	return readEven(addr, out, len);
 }
 
 static uint32_t read32(uint32_t addr) {
@@ -226,11 +258,11 @@ int main(int argc, char** argv) {
 		CHECK(got[i] == (uint8_t) (i * 7 + 3), "EWRAM[%d] = %02X", i, got[i]);
 	}
 
-	// Unaligned read, and one whose address carries out of the SETL bits.
+	// Unaligned read, and one that crosses into the next page.
 	v = read32(0x02000201);
 	CHECK(v == 0x1F18110A, "unaligned %08X", v);
-	v = read32(0x02003FFE);
-	CHECK(v == 0, "carry %08X", v);
+	v = read32(0x0200FFFE);
+	CHECK(v == 0, "page crossing %08X", v);
 	CHECK(retries == 0, "%d runs repeated against an idle game", retries);
 
 	// The game keeps running at full speed while we talk.
