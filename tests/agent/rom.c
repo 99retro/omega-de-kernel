@@ -47,6 +47,9 @@ int main(void) {
 		for (int i = 0; i < 128; i++) {
 			((volatile u16*)0x07000000)[i * 4] = 0x0200; // hidden
 		}
+		for (int i = 0; i < 0x200; i++) {
+			((volatile u32*)0x06017800)[i] = 0x22222222; // sprite tiles streamed in
+		}
 		EWRAM_FRAMES++;
 		if (!(EWRAM_FRAMES & 63)) {
 			iprintf("\x1b[8;1HSIOCNT %04X RCNT %04X", REG_SIOCNT, REG_RCNT);

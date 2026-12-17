@@ -9,7 +9,7 @@
 #include <string.h>
 #include "notice/notice_art.h"
 
-#define MAGIC 0x4C05
+#define MAGIC 0x4C06
 #define ADDR_HI(o) (0xA000 | ((o) >> 8))
 #define ADDR_LO(o) (0xA100 | ((o) & 0xFF))
 #define ARM 0xA200
@@ -276,44 +276,51 @@ static bool writeBig(uint32_t addr, const uint8_t* data, int len) {
 	return true;
 }
 
-// The achievement notice, as the ESP shows it: tiles into OBJ VRAM's tail,
-// palette and OAM blocks, DISPSTAT's VCount line, the flag; then put back.
+// Keep the link busy for n frames, about one word per 1.8 ms as the ESP pings.
+static void ping(int n, int keys) {
+	core->setKeys(core, keys);
+	int was = gap, k = n * FRAME_CYCLES / 30000;
+	gap = 30000;
+	for (int i = 0; i < k; i++) {
+		txq[i] = STATUS_MAGIC;
+	}
+	transact(k);
+	gap = was;
+}
+
+// The achievement notice, as the ESP shows it (agent v6): staged at the end of
+// EWRAM, flag set, pinged while it shows, then the game's own tiles, palette and
+// OAM staged back for a moment, the flag cleared and the stage zeroed. The game
+// trashes OBJ VRAM's tail every frame, like Castlevania.
 static void noticeTest(int map1d, const char* shot) {
 	int keys = map1d ? 0 : 0x100; // R: 2D mapping
 	frames(2, keys);
-	uint8_t tiles[1024], vram[0x600];
+	uint8_t tiles[1024], stage[1024], old[1024];
 	uint16_t pal[16], oam[16], oldOam[16], oldPal[16], got[16];
-	uint8_t stat[2];
 	notice_art("Primeiro passo", "10 pts  Achou a espada", tiles, pal);
 	CHECK(readMem(0x040043E0, (uint8_t*) oldOam, 32) && readMem(0x040047E0, (uint8_t*) oldPal, 32), "OAM/palette read");
-	CHECK(readMem(0x0400F800, vram, sizeof vram) && readMem(0x04000004, stat, 2), "VRAM/DISPSTAT read");
+	uint32_t second = 0x0400F800 + (map1d ? 0x200 : 0x400);
+	CHECK(readMem(0x0400F800, old, 512) && readMem(second, old + 512, 512), "VRAM read");
 	notice_oam(map1d, oldOam, oam);
-	uint8_t art[0x600];
-	memcpy(art, vram, sizeof art);
 	for (int i = 0; i < 1024; i++) {
-		art[notice_tile_at(map1d, i)] = tiles[i];
+		stage[notice_stage_at(map1d, i)] = tiles[i];
 	}
-	CHECK(writeBig(0x0400F800, art, sizeof art), "notice tiles");
-	CHECK(writeBig(0x0400FFA0, (uint8_t*) pal, 32) && writeBig(0x0400FFC0, (uint8_t*) oam, 32), "notice blocks");
-	uint8_t line[2] = { stat[0] | 0x20, NOTICE_LINE };
-	CHECK(writeMem(0x04000004, line, 2), "DISPSTAT");
+	CHECK(writeBig(NOTICE_STAGE, stage, 1024) && writeBig(NOTICE_PAL, (uint8_t*) pal, 32) && writeBig(NOTICE_OAM, (uint8_t*) oam, 32), "stage");
 	static const uint8_t magic[4] = { 0x49, 0x54, 0x4F, 0x4E };
-	CHECK(writeMem(0x0400FFFC, magic, 4), "notice flag");
-	frames(4, keys);
-	// The game hides every sprite at the start of the VBlank; the agent puts the
-	// box back at line 220. On screen: the box's gold edge at its left side.
+	CHECK(writeMem(NOTICE_FLAG, magic, 4), "notice flag");
+	ping(6, keys);
+	// On screen: the box's gold edge at its left side.
 	uint32_t edge = video[8 * videoW + 56], inside = video[8 * videoW + 60];
 	CHECK(edge != inside && (edge & 0xFF) > 0xC0, "no notice on screen (%06X %06X)", edge, inside);
 	screenshot(shot);
-	// Put back: the game's own OAM and palette through the blocks, then off.
-	CHECK(writeBig(0x0400FFA0, (uint8_t*) oldPal, 32) && writeBig(0x0400FFC0, (uint8_t*) oldOam, 32), "blocks back");
+	CHECK(writeBig(NOTICE_STAGE, old, 1024) && writeBig(NOTICE_PAL, (uint8_t*) oldPal, 32) && writeBig(NOTICE_OAM, (uint8_t*) oldOam, 32), "stage back");
+	ping(3, keys);
+	static uint8_t zero[NOTICE_END - NOTICE_STAGE];
+	CHECK(writeMem(NOTICE_FLAG, zero, 4) && writeBig(NOTICE_STAGE, zero, sizeof zero), "notice off");
 	frames(3, keys);
-	static const uint8_t off[4];
-	CHECK(writeMem(0x0400FFFC, off, 4) && writeMem(0x04000004, stat, 2), "notice off");
-	CHECK(writeBig(0x0400F800, vram, sizeof vram), "VRAM back");
-	frames(3, keys);
-	CHECK(readMem(0x040043E0, (uint8_t*) got, 32) && got[0] == 0x0200 && got[4] == 0x0200, "game OAM not back (%04X)", got[0]);
 	CHECK(readMem(0x040047E0, (uint8_t*) got, 32) && !memcmp(got, oldPal, 32), "palette not back");
+	uint8_t back[sizeof zero];
+	CHECK(readMem(NOTICE_STAGE, back, sizeof back) && !memcmp(back, zero, sizeof zero), "stage not zeroed");
 	uint16_t in = 0;
 	CHECK(exchange(STATUS_MAGIC, &in) && in == MAGIC, "agent gone after the notice");
 }

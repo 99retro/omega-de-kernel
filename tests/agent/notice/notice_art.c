@@ -49,3 +49,8 @@ uint32_t notice_tile_at(int map_1d, int i) {
     int sprite = i / 256, t = (i % 256) / 32, tx = t % 4, ty = t / 4;
     return ((ty * 32) + sprite * 4 + tx) * 32 + i % 32;
 }
+
+uint32_t notice_stage_at(int map_1d, int i) {
+    uint32_t t = notice_tile_at(map_1d, i);
+    return t < 0x200 ? t : 0x200 | (t & 0x1FF);
+}
