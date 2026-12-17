@@ -37,15 +37,26 @@ def patch(rom: bytes, agent: bytes, stub=None) -> bytes:
     for i in hits:
         words[i] = RELOCATED
 
-    words[0] = 0xEA000000 | ((len(rom) - 8) // 4)
+    # Like the kernel, use the padding at the end of the ROM when there is
+    # enough of it, so the file keeps its size.
+    data_end = len(rom)
+    while data_end and rom[data_end - 1] == rom[-1]:
+        data_end -= 1
+    start = (data_end + 4 + 15) & ~15
+    if start + len(agent) + 0x400 > len(rom):
+        start = len(rom)
+    tail = rom[start + (0 if stub else len(agent)):] if stub is None else b""
+    words = words[:start // 4]
+
+    words[0] = 0xEA000000 | ((start - 8) // 4)
     if stub is None:
-        blob = agent[:-8] + struct.pack("<II", entry, 0)
+        blob = agent[:-8] + struct.pack("<II", entry, 0) + bytes(tail)
     else:
         # Mirrors Link_agent_attach: stub first, its return address aimed at
         # the agent, the agent chaining to the stub's handler.
         code, return_offset, irq_offset = stub
         code = bytearray(code.ljust((len(code) + 3) & ~3, b"\0"))
-        here = ROM_BASE + len(rom)
+        here = ROM_BASE + start
         struct.pack_into("<I", code, return_offset, here + len(code))
         blob = bytes(code) + agent[:-8] + struct.pack("<II", entry, here + irq_offset)
     return struct.pack(f"<{len(words)}I", *words) + blob
