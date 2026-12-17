@@ -7,6 +7,7 @@
 		
 	.global  Sleep_ReplaceIRQ_start
 	.global  Sleep_ReplaceIRQ_end
+	.global  Sleep_irq
 	.global  Return_address_L
 	.global  Sleep_key
 	.global  Reset_key
@@ -92,6 +93,7 @@ Sleep_ReplaceIRQ_start:
 Return_address_L:
 	.ltorg
 @;--------------------------------------------------------------
+Sleep_irq:
 my_irq:
 	@;r0 = reg_base
 	@;r1 = REG_IE,REG_IF

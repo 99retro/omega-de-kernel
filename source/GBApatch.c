@@ -286,6 +286,7 @@ void SetTrimSize(u8* buffer,u32 romsize,u32 iSize,u32 mode,BYTE saveMODE)
 	if(gl_cheat_on==1){
 		PATCH_LENGTH = 0x2000;
 	}
+	PATCH_LENGTH += 0x200; // link agent
 	
   if(0)
   {
@@ -378,6 +379,27 @@ void Patch_B_address(void)
 	}	
 }
 //------------------------------------------------------------------
+// Link agent (gba_link_agent.s): memory reads over the link port while the
+// game runs. It goes right after the kernel's own IRQ stub. The stub's return
+// address is pointed at the agent, which installs itself as the IRQ handler
+// and then enters the game; the agent chains to the stub's handler.
+// Returns the new patch size.
+static u32 Link_agent_attach(u8* patchbuffer, u32 copysize, u32 return_offset, u32 irq_offset)
+{
+	u8* agent_start = (u8*)Link_agent_start;
+	u32 agent_size = (u8*)Link_agent_end - agent_start;
+	u32 agent_offset = (copysize + 3) & ~3;
+	if (iTrimSize + agent_offset + agent_size > 0x2000000) {
+		return copysize; // no room after a 32MB ROM: the game runs without the agent
+	}
+	u8* agent = patchbuffer + agent_offset;
+	dmaCopy((void*)agent_start, agent, agent_size);
+	*(vu32*)(agent + ((u8*)Link_agent_return - agent_start)) = *(vu32*)(patchbuffer + return_offset);
+	*(vu32*)(agent + ((u8*)Link_agent_next - agent_start)) = 0x8000000 + iTrimSize + irq_offset;
+	*(vu32*)(patchbuffer + return_offset) = 0x8000000 + iTrimSize + agent_offset;
+	return agent_offset + agent_size;
+}
+//------------------------------------------------------------------
 void Patch_Reset_Sleep(u32 *Data)
 {	    
 	Patch_B_address();
@@ -419,7 +441,8 @@ void Patch_Reset_Sleep(u32 *Data)
   	*(vu32*)(patchbuffer+Sleep_key_offset) = sleep_key&0x3FF;	
   }
 
-	Write(iTrimSize, patchbuffer, p_patch_end-p_patch_start);
+	u32 copysize = Link_agent_attach(patchbuffer, p_patch_end-p_patch_start, Return_address_offset, (u8*)Sleep_irq - p_patch_start);
+	Write(iTrimSize, patchbuffer, copysize);
 }
 //------------------------------------------------------------------
 void Patch_RTS_Cheat(u32 *Data)
@@ -489,6 +512,7 @@ void Patch_RTS_Cheat(u32 *Data)
 
 	u32 copysize = p_no_cheat_end-p_patch_start ;
 	copysize = copysize +  gl_cheat_count*8;
+	copysize = Link_agent_attach(patchbuffer, copysize, Return_address_offset, (u8*)RTS_Cheat_irq - p_patch_start);
 	
 	if(	iTrimSize+copysize > 0x2000000){
 		copysize = 0x2000000 - iTrimSize;
@@ -533,6 +557,7 @@ void Patch_RTS_only(u32 *Data)
   *(vu32*)(patchbuffer+RTS_only_LOAD_key_offset) = RTS_only_LOAD_key_val&0x3FF;	
 
 	u32 copysize = p_patch_end - p_patch_start ;
+	copysize = Link_agent_attach(patchbuffer, copysize, Return_address_offset, (u8*)RTS_only_irq - p_patch_start);
 	
 	if(	iTrimSize+copysize > 0x2000000){
 		copysize = 0x2000000 - iTrimSize; //????
