@@ -277,14 +277,22 @@ static bool writeBig(uint32_t addr, const uint8_t* data, int len) {
 }
 
 // Keep the link busy for n frames, about one word per 1.8 ms as the ESP pings.
+static int shown, missed; // frames with and without the box while pinged (after it first showed)
 static void ping(int n, int keys) {
 	core->setKeys(core, keys);
-	int was = gap, k = n * FRAME_CYCLES / 30000;
+	int was = gap, k = FRAME_CYCLES / 30000;
 	gap = 30000;
-	for (int i = 0; i < k; i++) {
-		txq[i] = STATUS_MAGIC;
+	for (int f = 0; f < n; f++) {
+		for (int i = 0; i < k; i++) {
+			txq[i] = STATUS_MAGIC;
+		}
+		transact(k);
+		uint32_t edge = video[8 * videoW + 56], inside = video[8 * videoW + 60];
+		bool on = edge != inside && (edge & 0xFF) > 0xC0;
+		if (on) shown++; else if (shown) missed++;
+		if (getenv("NOTICE_TRACE")) putchar(on ? '#' : '.');
 	}
-	transact(k);
+	if (getenv("NOTICE_TRACE")) putchar('\n');
 	gap = was;
 }
 
@@ -318,7 +326,9 @@ static void noticeTest(int map1d, const char* shot) {
 	CHECK(writeBig(NOTICE_STAGE, stage, 1024) && writeBig(NOTICE_PAL, (uint8_t*) pal, 32) && writeBig(NOTICE_OAM, (uint8_t*) oam, 32), "stage");
 	static const uint8_t magic[4] = { 0x49, 0x54, 0x4F, 0x4E };
 	CHECK(writeMem(NOTICE_FLAG, magic, 4), "notice flag");
-	ping(6, keys);
+	shown = missed = 0;
+	ping(30, keys);
+	CHECK(!missed, "the box missed %d of %d frames", missed, shown + missed);
 	// On screen: the box's gold edge at its left side.
 	uint32_t edge = video[8 * videoW + 56], inside = video[8 * videoW + 60];
 	CHECK(edge != inside && (edge & 0xFF) > 0xC0, "no notice on screen (%06X %06X)", edge, inside);
