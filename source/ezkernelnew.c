@@ -2696,7 +2696,7 @@ u8 SD_list_MENU(u32 show_offset,	u32 file_select,u32 play_re )
 		res=f_chdir(currentpath);//can open  re list game
 		havecht = Check_cheat_file(pfilename);	
 		old_Save_num = Check_mde_file(pfilename);	
-		Save_num	= old_Save_num;
+		Save_num	= old_Save_num; MENU_line=1; // link agent: cursor starts on BOOT WITH ADDON
 		MENU_max = 4+ ((gl_cheat_on==1)? ((havecht>0)?1:0):0) ;			
 	}
 		
@@ -2780,7 +2780,7 @@ re_show_menu:
 		else if(keysdown & KEY_A)
 		{
 			if(MENU_line==1){//check switch
-				if((gl_reset_on |  gl_rts_on| gl_sleep_on| gl_cheat_on) == 0)	{
+				if(0) // link agent: addon boot works with every switch off	{
 				// do nothing
 				}
 				else break;
@@ -2898,7 +2898,7 @@ re_show_menu:
 				gl_rts_on 	= Read_SET_info(assress_v_rts);
 				gl_sleep_on = Read_SET_info(assress_v_sleep);
 				gl_cheat_on = Read_SET_info(assress_v_cheat);
-				if((gl_reset_on==1) || (gl_rts_on==1) || (gl_sleep_on==1) || (gl_cheat_on==1))
+				if(1) // link agent: a game booted with addon always carries it, switches or not
 				{
 					if(gl_rts_on==1)
 					{		
