@@ -18,6 +18,10 @@ extern "C" {
 // Lines are Latin-1, at most 15 characters each are shown. tiles: 1024 bytes,
 // sprite k's 8 tiles at k * 256 (4 wide, 2 high, row by row).
 void notice_art(const char *line1, const char *line2, uint8_t tiles[1024], uint16_t pal[16]);
+// The same with the achievement's badge (16x16, RGBA) at the left, in palette entries 4-15 (its 12
+// colours used most), and 13 characters a line.
+void notice_art_badge(const char *line1, const char *line2, const uint8_t rgba[16 * 16 * 4], uint8_t tiles[1024],
+                      uint16_t pal[16]);
 // OAM 124-127 for the box at the top centre. attr3 (the affine parameters
 // sharing those entries) comes from the game's own OAM, in old.
 void notice_oam(int map_1d, const uint16_t old[16], uint16_t oam[16]);

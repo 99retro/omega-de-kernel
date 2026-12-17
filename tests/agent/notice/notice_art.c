@@ -10,7 +10,7 @@ static void put(uint8_t *tiles, int x, int y, int c) {
 }
 
 static void text(uint8_t *tiles, const char *s, int x, int y, int c) {
-    for (int n = 0; *s && n < 15; s++, n++, x += 8) {
+    for (int n = 0; *s && x + 8 <= 126; s++, n++, x += 8) {
         uint8_t ch = (uint8_t)*s;
         if (ch < 32) ch = '?';
         const uint8_t *g = font8x8[ch - 32];
@@ -53,4 +53,45 @@ uint32_t notice_tile_at(int map_1d, int i) {
 uint32_t notice_stage_at(int map_1d, int i) {
     uint32_t t = notice_tile_at(map_1d, i);
     return t < 0x200 ? t : 0x200 | (t & 0x1FF);
+}
+
+void notice_art_badge(const char *line1, const char *line2, const uint8_t rgba[16 * 16 * 4], uint8_t tiles[1024],
+                      uint16_t pal[16]) {
+    notice_art("", "", tiles, pal);
+    // The badge's colours in GBA form, the 12 used most kept (palette entries 4-15).
+    uint16_t px[256], top[12];
+    int count[256], colours = 0;
+    uint16_t seen[256];
+    for (int i = 0; i < 256; i++) {
+        const uint8_t *p = rgba + i * 4;
+        px[i] = p[3] < 128 ? 0xFFFF : RGB(p[0], p[1], p[2]);
+        if (px[i] == 0xFFFF) continue;
+        int k = 0;
+        while (k < colours && seen[k] != px[i]) k++;
+        if (k == colours) seen[colours] = px[i], count[colours++] = 0;
+        count[k]++;
+    }
+    int n = 0;
+    for (; n < 12 && n < colours; n++) {
+        int best = n;
+        for (int k = n + 1; k < colours; k++)
+            if (count[k] > count[best]) best = k;
+        uint16_t c = seen[best]; int t = count[best];
+        seen[best] = seen[n], count[best] = count[n], seen[n] = c, count[n] = t;
+        top[n] = c, pal[4 + n] = c;
+    }
+    for (int i = 0; i < 256; i++) {
+        int c = 1;  // see-through: the box
+        if (px[i] != 0xFFFF) {
+            long best = 1L << 30;
+            for (int k = 0; k < n; k++) {
+                int dr = (px[i] & 31) - (top[k] & 31), dg = (px[i] >> 5 & 31) - (top[k] >> 5 & 31), db = (px[i] >> 10 & 31) - (top[k] >> 10 & 31);
+                long d = dr * dr + dg * dg + db * db;
+                if (d < best) best = d, c = 4 + k;
+            }
+        }
+        put(tiles, 2 + i % 16, i / 16, c);
+    }
+    text(tiles, line1, 20, 0, 2);
+    text(tiles, line2, 20, 8, 3);
 }

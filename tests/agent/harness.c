@@ -297,7 +297,17 @@ static void noticeTest(int map1d, const char* shot) {
 	frames(2, keys);
 	uint8_t tiles[1024], stage[1024], old[1024];
 	uint16_t pal[16], oam[16], oldOam[16], oldPal[16], got[16];
-	notice_art("Primeiro passo", "10 pts  Achou a espada", tiles, pal);
+	if (map1d) { // with a badge: a ring of colours on see-through
+		uint8_t rgba[16 * 16 * 4];
+		for (int i = 0; i < 256; i++) {
+			int x = i % 16 - 8, y = i / 16 - 8, r2 = x * x + y * y;
+			uint8_t* p = rgba + i * 4;
+			p[0] = 40 + 13 * (i % 16), p[1] = 200 - 12 * (i / 16), p[2] = r2 < 20 ? 255 : 60, p[3] = r2 < 64 ? 255 : 0;
+		}
+		notice_art_badge("Primeiro passo", "+10 Achou a espada", rgba, tiles, pal);
+	} else {
+		notice_art("Primeiro passo", "10 pts  Achou a espada", tiles, pal);
+	}
 	CHECK(readMem(0x040043E0, (uint8_t*) oldOam, 32) && readMem(0x040047E0, (uint8_t*) oldPal, 32), "OAM/palette read");
 	uint32_t second = 0x0400F800 + (map1d ? 0x200 : 0x400);
 	CHECK(readMem(0x0400F800, old, 512) && readMem(second, old + 512, 512), "VRAM read");
