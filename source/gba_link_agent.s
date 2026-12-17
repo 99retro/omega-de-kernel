@@ -6,7 +6,7 @@
 @; port is the parent. Multiplayer mode needs only SC, SD, SI and GND,
 @; which is all the child end of a 2-player cable carries (no SO).
 @;
-@; Protocol v3. Words are 16 bit. Each exchange carries one command in and
+@; Protocol v4. Words are 16 bit. Each exchange carries one command in and
 @; the answer to the previous command out.
 @;   0nnnnnnn nnnnnnnn  READ     answer the 2 bytes at page base + n * 2
 @;   100..... .....ppp  SETPAGE  select page p, zero the read counter,
@@ -20,8 +20,11 @@
 @;   A0hh  ADDR_HI  answer A0hh
 @;   A1ll  ADDR_LO  after ADDR_HI: answer hhll, the byte offset in the page
 @;   A200  ARM      after ADDR_LO: answer hhll again
-@;   A3bb  DATA     after ARM or DATA: write byte bb at page base + the
-@;                  offset answered last, answer offset + 1
+@;   Bobb  DATA     after ARM or DATA: write byte bb at page base + the
+@;                  offset answered last, answer offset + 1. o is the low
+@;                  nibble of the offset the parent means: a DATA that finds
+@;                  another offset answered (a word served late, or lost)
+@;                  is refused, so a byte never lands one place off.
 @;   A500  RESET_ARM  answer 5AFE
 @;   A600  RESET_GAME after RESET_ARM: restart the game (no answer)
 @;   A601  RESET_MENU after RESET_ARM: back to the EZ-Flash menu
@@ -194,6 +197,8 @@ steps:
 	and	r4, r4, #0x30		@; step reached << 4
 	ldrh	r5, [r2, #REG_SIOMULTI1] @; our last answer, as it went out
 	and	r3, r1, #0xF000
+	cmp	r3, #0xB000
+	beq	data
 	cmp	r3, #0xA000
 	bne	step_bad
 	and	r3, r1, #0x0F00
@@ -204,8 +209,6 @@ steps:
 	beq	addr_lo
 	cmp	r3, #0x0200
 	beq	arm
-	cmp	r3, #0x0300
-	beq	data
 	cmp	r3, #0x0500
 	beq	reset_arm
 	cmp	r3, #0x0600
@@ -238,6 +241,11 @@ arm:
 data:
 	cmp	r4, #0x30
 	bne	step_bad
+	and	r3, r1, #0x0F00
+	and	r12, r5, #0x0F
+	cmp	r3, r12, lsl #8
+	bne	step_bad
+	and	r1, r1, #0xFF
 	ldrh	r3, [r2, #REG_SIOCNT]
 	and	r3, r3, #SIO_PAGE
 	cmp	r3, #6 << 9		@; ROM and I/O: no
@@ -329,7 +337,7 @@ pages:
 	.word	0x02000000, 0x02010000, 0x02020000, 0x02030000
 	.word	0x03000000, 0x0E000000, 0x08000000, 0x04000000
 link_magic:
-	.word	0x4C03			@; "L", protocol 3
+	.word	0x4C04			@; "L", protocol 4
 Link_agent_return:
 	.word	0x12345678		@; patched: original entry point
 Link_agent_next:

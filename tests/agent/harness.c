@@ -8,11 +8,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAGIC 0x4C03
+#define MAGIC 0x4C04
 #define ADDR_HI(o) (0xA000 | ((o) >> 8))
 #define ADDR_LO(o) (0xA100 | ((o) & 0xFF))
 #define ARM 0xA200
-#define DATA(b) (0xA300 | (b))
+#define DATA(o, b) (0xB000 | ((o) & 0xF) << 8 | (b))
+#define OLD_DATA(b) (0xA300 | (b)) // v3, refused
 #define RESET_ARM 0xA500
 #define RESET_GAME 0xA600
 #define RESET_MENU 0xA601
@@ -212,7 +213,7 @@ static uint32_t read32(uint32_t addr) {
 // Write len (<= 28) bytes as the ESP does: the address first, checked from
 // ADDR_LO's answer (it comes back during ARM's exchange), then the bytes,
 // each answered with the offset of the next. False if any answer is off.
-static bool writeMem(uint32_t addr, const uint8_t* data, int len) {
+static bool writeOnce(uint32_t addr, const uint8_t* data, int len) {
 	int page = pageOf(addr);
 	uint16_t off = addr & 0xFFFF;
 	txq[0] = SETPAGE(page), txq[1] = ADDR_HI(off), txq[2] = ADDR_LO(off), txq[3] = ARM;
@@ -220,7 +221,7 @@ static bool writeMem(uint32_t addr, const uint8_t* data, int len) {
 		return false;
 	}
 	for (int i = 0; i < len; i++) {
-		txq[i] = DATA(data[i]);
+		txq[i] = DATA(off + i, data[i]);
 	}
 	txq[len] = STATUS_MAGIC;
 	if (!transact(len + 1) || rxq[0] != off) {
@@ -232,6 +233,17 @@ static bool writeMem(uint32_t addr, const uint8_t* data, int len) {
 		}
 	}
 	return true;
+}
+
+// As the ESP does: a run refused (a word served late) is sent again.
+static bool writeMem(uint32_t addr, const uint8_t* data, int len) {
+	for (int tries = 0; tries < 5; tries++) {
+		if (writeOnce(addr, data, len)) {
+			return true;
+		}
+		retries++;
+	}
+	return false;
 }
 
 // RESET_ARM then the reset. RESET_ARM's answer comes back during the reset's
@@ -366,15 +378,53 @@ int main(int argc, char** argv) {
 	CHECK(readMem(0x0E000010, back, 8) && !memcmp(back, pattern, 8), "save RAM write did not land");
 	CHECK(writeMem(0x0E00FFFE, pattern, 2), "save RAM write at the page end");
 	// Out of order, refused pages, wrong arming: DEAD and nothing written.
-	txq[0] = SETPAGE(0), txq[1] = DATA(0x77), txq[2] = STATUS_MAGIC;
+	txq[0] = SETPAGE(0), txq[1] = DATA(0, 0x77), txq[2] = STATUS_MAGIC;
 	CHECK(transact(3) && rxq[2] == DEAD, "DATA without ARM answered %04X", rxq[2]);
 	txq[0] = SETPAGE(0), txq[1] = ADDR_LO(0x1000), txq[2] = ARM, txq[3] = STATUS_MAGIC;
 	CHECK(transact(4) && rxq[2] == DEAD && rxq[3] == DEAD, "ADDR_LO without ADDR_HI answered %04X %04X", rxq[2], rxq[3]);
 	CHECK(readMem(0x02001000, back, 1) && back[0] == pattern[0], "a refused write landed");
-	txq[0] = SETPAGE(6), txq[1] = ADDR_HI(0x10), txq[2] = ADDR_LO(0x10), txq[3] = ARM, txq[4] = DATA(0), txq[5] = STATUS_MAGIC;
+	txq[0] = SETPAGE(6), txq[1] = ADDR_HI(0x10), txq[2] = ADDR_LO(0x10), txq[3] = ARM, txq[4] = DATA(0x10, 0), txq[5] = STATUS_MAGIC;
 	CHECK(transact(6) && rxq[5] == DEAD, "ROM write answered %04X", rxq[5]);
-	txq[0] = SETPAGE(7), txq[1] = ADDR_HI(0x200), txq[2] = ADDR_LO(0x200), txq[3] = ARM, txq[4] = DATA(0), txq[5] = STATUS_MAGIC;
+	txq[0] = SETPAGE(7), txq[1] = ADDR_HI(0x200), txq[2] = ADDR_LO(0x200), txq[3] = ARM, txq[4] = DATA(0x200, 0), txq[5] = STATUS_MAGIC;
 	CHECK(transact(6) && rxq[5] == DEAD, "I/O write answered %04X", rxq[5]);
+	// The Castlevania case: a game that holds our interrupt back while the
+	// parent sends at full speed. Words get served late; none may land one
+	// place off. Save RAM around the run is checked untouched.
+	{
+		uint8_t around[96], want[96], run[28];
+		for (int i = 0; i < 96; i++) {
+			want[i] = (uint8_t) (i * 7 + 1);
+		}
+		CHECK(writeMem(0x0E000200, want, 28) && writeMem(0x0E000200 + 28, want + 28, 28) && writeMem(0x0E000200 + 56, want + 56, 28) && writeMem(0x0E000200 + 84, want + 84, 12), "save RAM fill");
+		for (int i = 0; i < 28; i++) {
+			run[i] = (uint8_t) ~want[34 + i];
+		}
+		core->setKeys(core, KEY_L);
+		int before = retries, landed = 0;
+		for (int k = 0; k < 20; k++) {
+			landed += writeOnce(0x0E000200 + 34, run, 28);
+			for (int i = 0; i < 28; i++) {
+				run[i] = ~run[i];
+			}
+			CHECK(readMem(0x0E000200, around, 96), "save RAM read back");
+			for (int i = 0; i < 96; i++) {
+				if (i >= 34 && i < 62) continue;
+				CHECK(around[i] == want[i], "a byte landed off the run at +%d (try %d)", i, k);
+			}
+		}
+		core->setKeys(core, 0);
+		printf("IE rewritten: %d of 20 runs went through whole, nothing off the run\n", landed);
+		(void) before;
+	}
+
+	// A lost DATA: the next one names an offset the agent did not answer.
+	txq[0] = SETPAGE(0), txq[1] = ADDR_HI(0x1000), txq[2] = ADDR_LO(0x1000), txq[3] = ARM;
+	txq[4] = DATA(0x1001, 0x77), txq[5] = DATA(0x1002, 0x78), txq[6] = STATUS_MAGIC;
+	CHECK(transact(7) && rxq[5] == DEAD && rxq[6] == DEAD, "DATA for the wrong offset answered %04X %04X", rxq[5], rxq[6]);
+	CHECK(readMem(0x02001000, back, 3) && !memcmp(back, pattern, 3), "a byte for the wrong offset landed");
+	txq[0] = SETPAGE(0), txq[1] = ADDR_HI(0x1000), txq[2] = ADDR_LO(0x1000), txq[3] = ARM, txq[4] = OLD_DATA(0x77), txq[5] = STATUS_MAGIC;
+	CHECK(transact(6) && rxq[5] == DEAD, "v3 DATA answered %04X", rxq[5]);
+	CHECK(readMem(0x02001000, back, 1) && back[0] == pattern[0], "a v3 DATA landed");
 	txq[0] = SETPAGE(0), txq[1] = RESET_GAME, txq[2] = STATUS_MAGIC;
 	CHECK(transact(3) && rxq[2] == DEAD, "RESET without RESET_ARM answered %04X", rxq[2]);
 	CHECK(read32(0x03000400) == 0xC0FFEE42, "game state lost");
