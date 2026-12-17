@@ -1,18 +1,26 @@
-// Plays the dongle (SPI master) against a ROM patched with the link agent,
-// inside mGBA. Usage: harness patched.gba
+// Plays the dongle (multiplayer-mode parent) against a ROM patched with the
+// link agent, inside mGBA. Usage: harness patched.gba
 #include <mgba/core/core.h>
 #include <mgba/core/log.h>
 #include <mgba/internal/gba/gba.h>
 #include <mgba/internal/gba/io.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
-#define MAGIC 0x4C4E4B01u
-#define READ(addr) (0x10000000u | (addr))
+#define MAGIC 0x4C02
+#define READ 0x0000
+#define SETL(addr) (0x4000 | ((addr) & 0x3FFF))
+#define SETH(addr) (0x8000 | (((addr) >> 14) & 0x3FFF))
+#define STATUS_MAGIC 0xC000
+#define STATUS_LO 0xC001
+#define STATUS_HI 0xC002
 #define KEY_A 0x001
 #define KEY_B 0x002
 #define KEY_L 0x200
-#define CLOCK_CYCLES 2100 // CPU cycles while the master clocks 32 bits at 256 kHz
+#define FRAME_CYCLES 280896
+#define GAP_FAST 7000 // one 36 bit exchange at 115200 baud plus a pause
+#define GAP_SLOW (FRAME_CYCLES + 20000) // for games that mask our interrupt
 
 static struct mCore* core;
 static struct GBA* gba;
@@ -37,34 +45,29 @@ static uint16_t* io(int reg) {
 	return &gba->memory.io[reg >> 1];
 }
 
-static bool agentReady(void) {
-	return (*io(REG_RCNT) >> 4) == 0 && (*io(REG_SIOCNT) & 0x7081) == 0x5080;
+static bool agentOwnsPort(void) {
+	return (*io(REG_RCNT) >> 4) == 0 && (*io(REG_SIOCNT) & 0xFF03) == 0x6103;
 }
 
-// The master lives on the emulator's clock: every CLOCK_CYCLES it looks at
-// the ready state and, if the agent is waiting, completes one exchange.
-static uint32_t txq[64], rxq[64];
+// The parent lives on the emulator's clock: every `gap` cycles it runs one
+// exchange if it has a word queued. Like the real thing it cannot tell
+// whether the agent served the previous word.
+#define QUEUE 300
+static uint16_t txq[QUEUE], rxq[QUEUE];
 static int txn, txi;
-static bool flood; // keep sending no-ops, for throughput
-static int words;
+static int gap = GAP_FAST;
 static struct mTimingEvent clockEvent;
 
 static void masterClock(struct mTiming* timing, void* context, uint32_t cyclesLate) {
 	(void) context;
-	if ((flood || txi < txn) && agentReady()) {
-		uint32_t out = flood ? 0 : txq[txi];
-		uint32_t in = *io(REG_SIODATA32_LO) | (uint32_t) *io(REG_SIODATA32_HI) << 16;
-		*io(REG_SIODATA32_LO) = out;
-		*io(REG_SIODATA32_HI) = out >> 16;
-		*io(REG_SIOCNT) &= ~0x0080;
-		gba->sio.siocnt = *io(REG_SIOCNT);
+	if (txi < txn && agentOwnsPort()) {
+		rxq[txi] = *io(REG_SIOMLT_SEND);
+		*io(REG_SIOMULTI0) = txq[txi];
+		*io(REG_SIOMULTI1) = rxq[txi];
+		txi++;
 		GBARaiseIRQ(gba, GBA_IRQ_SIO, cyclesLate);
-		if (!flood) {
-			rxq[txi++] = in;
-		}
-		words++;
 	}
-	mTimingSchedule(timing, &clockEvent, CLOCK_CYCLES - cyclesLate);
+	mTimingSchedule(timing, &clockEvent, gap); // a real parent never shortens the pause
 }
 
 static void frames(int n, int keys) {
@@ -75,7 +78,8 @@ static void frames(int n, int keys) {
 }
 
 // Send txq[0..n), leaving what came back in rxq. False on timeout.
-static bool transact(int n, int maxFrames) {
+static bool transact(int n) {
+	int maxFrames = (int) ((long long) n * gap / FRAME_CYCLES) + 30;
 	txn = n, txi = 0;
 	for (int i = 0; i < maxFrames && txi < txn; i++) {
 		core->runFrame(core);
@@ -85,25 +89,95 @@ static bool transact(int n, int maxFrames) {
 	return done;
 }
 
-static bool exchange(uint32_t out, uint32_t* in) {
+static bool exchange(uint16_t out, uint16_t* in) {
 	txq[0] = out;
-	bool done = transact(1, 30);
+	bool done = transact(1);
 	*in = rxq[0];
 	return done;
 }
 
-static uint32_t read32(uint32_t addr) {
-	txq[0] = READ(addr), txq[1] = 0;
-	CHECK(transact(2, 30), "no answer for %08X", addr);
-	return rxq[1];
+// One run of n READs. The answer to word i arrives with word i + 1, so the
+// run ends by asking for the address, which proves no word was dropped.
+static bool readRun(uint32_t addr, uint8_t* out, int n) {
+	int k = 0;
+	txq[k++] = SETH(addr);
+	txq[k++] = SETL(addr);
+	for (int i = 0; i < n; i++) {
+		txq[k++] = READ;
+	}
+	txq[k++] = STATUS_LO;
+	txq[k++] = STATUS_HI;
+	txq[k++] = STATUS_MAGIC;
+	if (!transact(k)) {
+		return false;
+	}
+	uint32_t end = (addr & 0x0FFFFFFF) + 2 * n;
+	if (rxq[n + 3] != (end & 0xFFFF) || rxq[n + 4] != end >> 16) {
+		if (getenv("LINK_DEBUG")) {
+			printf("run %08X n=%d gap=%d: end %04X:%04X want %08X, echoes %04X %04X, frame %u\n", addr, n, gap, rxq[n + 4], rxq[n + 3], end, rxq[1], rxq[2], (unsigned) core->frameCounter(core));
+		}
+		return false;
+	}
+	for (int i = 0; i < n; i++) {
+		out[i * 2] = rxq[i + 3];
+		out[i * 2 + 1] = rxq[i + 3] >> 8;
+	}
+	return true;
 }
 
-static int wordsPerSecond(int keys) {
-	words = 0;
-	flood = true;
-	frames(60, keys);
-	flood = false;
-	return words;
+static int retries;
+
+// Read len bytes (even), repeating runs that lost a word and falling back to
+// one word per frame when the game keeps our interrupt masked.
+static bool readMem(uint32_t addr, uint8_t* out, int len) {
+	while (len > 0) {
+		int n = len / 2;
+		int max = gap == GAP_FAST ? 64 : 8;
+		if (n > max) {
+			n = max;
+		}
+		int tries = 0;
+		while (!readRun(addr, out, n)) {
+			if (!agentOwnsPort()) {
+				return false;
+			}
+			retries++;
+			if (++tries == 3) {
+				gap = GAP_SLOW;
+				n = n > 8 ? 8 : n;
+			}
+			if (tries == 8) {
+				return false;
+			}
+		}
+		addr += n * 2, out += n * 2, len -= n * 2;
+	}
+	return true;
+}
+
+static uint32_t read32(uint32_t addr) {
+	uint8_t b[4] = { 0 };
+	CHECK(readMem(addr, b, 4), "no answer for %08X", addr);
+	return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t) b[3] << 24;
+}
+
+// Verified bytes read from EWRAM during one second of game time.
+static int bytesPerSecond(int keys) {
+	uint8_t buf[256];
+	int bytes = 0;
+	core->setKeys(core, keys);
+	uint32_t start = core->frameCounter(core);
+	while (core->frameCounter(core) - start < 60) {
+		int len = gap == GAP_FAST ? 256 : 16;
+		if (!readMem(0x02000200, buf, len)) {
+			break;
+		}
+		for (int i = 0; i < 64 && i < len; i++) {
+			CHECK(buf[i] == (uint8_t) (i * 7 + 3), "EWRAM[%d] = %02X", i, buf[i]);
+		}
+		bytes += len;
+	}
+	return bytes;
 }
 
 int main(int argc, char** argv) {
@@ -129,73 +203,73 @@ int main(int argc, char** argv) {
 	gba = core->board;
 	clockEvent.name = "Link master";
 	clockEvent.callback = masterClock;
-	mTimingSchedule(&gba->timing, &clockEvent, CLOCK_CYCLES);
+	mTimingSchedule(&gba->timing, &clockEvent, gap);
 
-	uint32_t in = 0, v;
+	uint16_t in = 0;
+	uint32_t v;
 
 	// The agent takes the idle port and offers its magic.
 	frames(30, 0);
-	CHECK(exchange(0, &in), "agent never armed");
-	CHECK(in == MAGIC, "hello %08X", in);
+	CHECK(exchange(STATUS_MAGIC, &in), "agent never took the port");
+	CHECK(in == MAGIC, "hello %04X", in);
 
-	// Aligned reads: ROM header, IWRAM.
+	// ROM header, IWRAM.
 	v = read32(0x080000A0);
 	CHECK(v == 0x4B4E494C, "ROM title %08X", v); // "LINK"
 	v = read32(0x03000400);
 	CHECK(v == 0xC0FFEE42, "IWRAM %08X", v);
 
-	// Pipelined block read: every exchange sends the next address and
-	// returns the previous answer.
+	// Block read.
 	uint8_t got[64];
-	for (int i = 0; i <= 16; i++) {
-		txq[i] = READ(0x02000200 + (i & 15) * 4);
-	}
-	CHECK(transact(17, 60), "block read stalled");
-	for (int i = 0; i < 16; i++) {
-		uint32_t word = rxq[i + 1];
-		got[i * 4] = word, got[i * 4 + 1] = word >> 8, got[i * 4 + 2] = word >> 16, got[i * 4 + 3] = word >> 24;
-	}
+	CHECK(readMem(0x02000200, got, 64), "block read failed");
 	for (int i = 0; i < 64; i++) {
 		CHECK(got[i] == (uint8_t) (i * 7 + 3), "EWRAM[%d] = %02X", i, got[i]);
 	}
 
-	// Unaligned read.
+	// Unaligned read, and one whose address carries out of the SETL bits.
 	v = read32(0x02000201);
 	CHECK(v == 0x1F18110A, "unaligned %08X", v);
-
-	// Unknown opcodes answer the magic.
-	exchange(0xF0000000, &in);
-	exchange(0, &in);
-	CHECK(in == MAGIC, "unknown op %08X", in);
+	v = read32(0x02003FFE);
+	CHECK(v == 0, "carry %08X", v);
+	CHECK(retries == 0, "%d runs repeated against an idle game", retries);
 
 	// The game keeps running at full speed while we talk.
 	uint32_t f0 = read32(0x02000100);
 	uint32_t c0 = core->frameCounter(core);
-	int fast = wordsPerSecond(0);
+	int fast = bytesPerSecond(0);
 	uint32_t f1 = read32(0x02000100);
 	uint32_t c1 = core->frameCounter(core);
 	CHECK(f1 - f0 >= c1 - c0 - 2 && f1 - f0 <= c1 - c0 + 2, "game frames %u vs emulated %u", f1 - f0, c1 - c0);
-	CHECK(fast > 600, "only %d words/s", fast);
+	CHECK(fast > 3000, "only %d bytes/s", fast);
+	// A game handler that acknowledges every pending interrupt at once (as
+	// libgba's does) now and then swallows ours. Rare, caught, repeated.
+	CHECK(retries <= 3, "%d runs repeated against an idle game", retries);
+	int idleRetries = retries;
+	retries = 0;
 
-	// A game that rewrites IE every frame only slows us down.
-	int slow = wordsPerSecond(KEY_L);
-	CHECK(slow >= 50, "only %d words/s with IE rewritten", slow);
+	// A game that rewrites IE every frame drops words: the address check
+	// catches it and the parent slows down to one word per frame.
+	core->setKeys(core, KEY_L);
 	v = read32(0x03000400);
 	CHECK(v == 0xC0FFEE42, "IWRAM with IE rewritten %08X", v);
+	CHECK(retries > 0 && gap == GAP_SLOW, "dropped words went unnoticed");
+	int slow = bytesPerSecond(KEY_L);
+	CHECK(slow >= 32, "only %d bytes/s with IE rewritten", slow);
+	gap = GAP_FAST;
 
 	// The game takes the port: the agent must leave it alone.
 	frames(3, KEY_A);
 	frames(30, 0);
-	CHECK((*io(REG_SIOCNT) & 0x3000) == 0x2000, "agent clobbered the game's mode: %04X", *io(REG_SIOCNT));
-	CHECK(!exchange(0, &in), "agent answered while the game owns the port");
+	CHECK((*io(REG_SIOCNT) & 0x3100) == 0x2000, "agent clobbered the game's mode: %04X", *io(REG_SIOCNT));
+	CHECK(!exchange(STATUS_MAGIC, &in), "agent answered while the game owns the port");
 
 	// The game lets go: the agent comes back with its magic.
 	frames(3, KEY_B);
 	frames(3, 0);
-	CHECK(exchange(0, &in), "agent did not come back");
-	CHECK(in == MAGIC, "hello after release %08X", in);
+	CHECK(exchange(STATUS_MAGIC, &in), "agent did not come back");
+	CHECK(in == MAGIC, "hello after release %04X", in);
 
-	printf("%d words/s idle game, %d words/s with IE rewritten every frame\n", fast, slow);
+	printf("%d bytes/s idle game (%d runs repeated), %d bytes/s with IE rewritten every frame\n", fast, idleRetries, slow);
 	printf(failures ? "FAILED (%d)\n" : "OK\n", failures);
 	return failures != 0;
 }
