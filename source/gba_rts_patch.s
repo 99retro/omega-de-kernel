@@ -3,6 +3,7 @@
 		
 	.global  RTS_ReplaceIRQ_start
 	.global  RTS_ReplaceIRQ_end
+	.global  RTS_Cheat_irq
 	.global  RTS_Return_address_L
 	.global  RTS_Sleep_key
 	.global  RTS_Reset_key
@@ -96,6 +97,7 @@ RTS_Return_address_L:
 spend_0x80:
 	.word 0x0203FE00   @; default
 @;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+RTS_Cheat_irq:
 RTS_irq:
 	LDR			R1, [R0,#0x200]
 	TST			R1, #0x10000

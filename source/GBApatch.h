@@ -39,6 +39,14 @@ extern void RTS_only_Return_address_L(void);
 extern void RTS_only_SAVE_key(void);
 extern void RTS_only_LOAD_key(void);
 
+extern void Sleep_irq(void);
+extern void RTS_Cheat_irq(void);
+extern void RTS_only_irq(void);
+extern void Link_agent_start(void);
+extern void Link_agent_return(void);
+extern void Link_agent_next(void);
+extern void Link_agent_end(void);
+
 
 extern void Fire_Emblem_0378_patch_start(void);
 extern void Fire_Emblem_0378_patch_end(void);
